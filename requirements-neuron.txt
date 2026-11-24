@@ -1,0 +1,9 @@
+# Neuron SDK (Linux x86_64 only). Versions follow the Neuron SDK 2.32 setup guide.
+# scripts/setup_neuron.sh writes the exact resolved versions to env/ - commit that
+# file so every result in the README is tied to a specific SDK build.
+--extra-index-url https://pip.repos.neuron.amazonaws.com
+neuronx-cc==2.*
+torch-neuronx==2.9.*
+torchvision
+nki
+ml_dtypes
