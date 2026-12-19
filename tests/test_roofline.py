@@ -48,3 +48,25 @@ def test_decode_is_memory_bound_and_long_prefill_is_compute_bound(spec):
 def test_latency_bound_is_positive_and_monotonic():
     lat = [rl.predicted_latency_us(rl.TRN1, T, D, N, "bfloat16", 410.0) for T in (128, 512, 2048)]
     assert all(v > 0 for v in lat) and lat == sorted(lat)
+
+
+@pytest.mark.parametrize(
+    "variant, w_reads, mib",
+    [("naive", 16, 840), ("fused", 16, 808), ("optimized", 2, 136), ("deferred", 16, 808)],
+)
+def test_variant_traffic_at_t2048(variant, w_reads, mib):
+    p = rl.predict_variant(rl.TRN1, variant, 2048, D, N, "bfloat16", 410.0)
+    assert p.w_reads == w_reads
+    assert p.hbm_bytes / rl.MiB == pytest.approx(mib, abs=0.01)  # + 8 KiB of gamma
+
+
+def test_super_blocks_flip_the_kernel_to_compute_bound():
+    fused = rl.predict_variant(rl.TRN1, "fused", 2048, D, N, "bfloat16", 410.0)
+    opt = rl.predict_variant(rl.TRN1, "optimized", 2048, D, N, "bfloat16", 410.0)
+    assert fused.bound == "memory" and opt.bound == "compute"
+    assert fused.floor_us / opt.floor_us == pytest.approx(1.8, abs=0.1)
+
+
+def test_one_token_tile_reads_w_once_in_every_variant():
+    preds = [rl.predict_variant(rl.TRN1, v, 128, D, N, "bfloat16", 410.0) for v in rl.VARIANT_TOKEN_BLOCK]
+    assert {p.w_reads for p in preds} == {1}

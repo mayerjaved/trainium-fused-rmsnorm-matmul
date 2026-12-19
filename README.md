@@ -60,6 +60,63 @@ measurements will confirm or refute this.
 
 ---
 
+## Predicted per variant
+
+Before measuring, here's what the loop structure alone predicts. This is the
+output of `python -m rmsnorm_matmul.roofline --variants`: a model, not a
+measurement. Times are in µs, Trn1, bf16, 410 GB/s, one NeuronCore. Each cell
+gives two bounds:
+
+* **The floor** assumes DMA and TensorE overlap perfectly, so the slower of the
+  two sets the time.
+* **The serial bound** assumes they never overlap: load, then compute.
+
+| Variant | T=128 | T=512 | T=2048 | W reads (T=2048) | HBM traffic (T=2048) | % of bf16 peak (T=2048) | vs naive (T=2048 floor) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| baseline (neuronx-cc) | — | — | — | — | — | — | — |
+| naive | 134–206 | 537–824 | 2,148–3,295 | 16 | 840 MiB | 34–52% | 1.00× |
+| fused | 129–201 | 517–803 | 2,066–3,213 | 16 | 808 MiB | 35–54% | 1.04× |
+| optimized | 129–201 | 287–435 | 1,146–1,494 | 2 | 136 MiB | 75–98% | 1.87× |
+| deferred | 129–201 | 517–803 | 2,066–3,213 | 16 | 808 MiB | 35–54% | 1.04× |
+
+How each number is built:
+
+* **Bytes.** Every variant reads x (16 MiB) and writes y (24 MiB) at T=2048.
+  * naive adds the 32 MiB round trip for the normalized x.
+  * W (48 MiB) is read once per 128-token tile in naive, fused and deferred, and
+    once per 1,024-token super-block in optimized.
+  * deferred reads a gamma-folded copy of W (prepared offline, same size), so
+    its traffic matches fused.
+* **Memory time.** Bytes ÷ 410 GB/s.
+* **Compute time.** 2·T·D·N ÷ 91.8 TFLOPS, plus about 2% for the 128×128
+  transposes on TensorE.
+* **naive's extra pass.** naive's norm pass runs before the matmul and overlaps
+  nothing, so its time is added on top.
+* **Baseline.** There's no prediction: the compiler picks its own loop order.
+
+**How far to trust it:**
+
+* The ordering is the robust part:
+  * At T=128, every variant reads W exactly once, so they all tie.
+  * At T=2048, optimized should beat fused, and fusing alone should buy about 4%.
+* The absolute times are less certain:
+  * **Bandwidth is the biggest unknown.** 410 GB/s assumes the chip's 820 GB/s
+    splits evenly across its two cores, but one core alone may get more. At
+    820 GB/s every variant is compute-bound at T=2048, and fused and optimized
+    tie at the floor. Super-blocks would then win only by hiding loads: the
+    serial bound of 2,180 µs drops to 1,320. Run it with `--bandwidth device`.
+    The Day 4 DMA probe settles which case is real.
+  * **Overlap.** fused and deferred have no multi-buffering in their plans, so
+    expect them nearer the serial bound.
+  * **Not modelled:** spec peaks are upper limits, and the model leaves out
+    TensorE instruction overhead, launch overhead (which matters at T=128) and
+    ScalarE/VectorE time (assumed hidden). Each of these only adds time.
+    Measured times shouldn't beat the floor unless the bandwidth assumption is
+    wrong.
+  * **Data type.** At fp32, TensorE runs at a quarter of the bf16 rate, so
+    every variant is compute-bound at about 4,600 µs, and fused and optimized
+    tie at the floor.
+
 ## Results
 
 *To be measured on Days 4-6.* Device time is from `neuron-explorer` profiles, at

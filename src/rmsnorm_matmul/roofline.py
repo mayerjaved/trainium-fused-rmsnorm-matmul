@@ -153,6 +153,94 @@ def sbuf_fraction(n_bytes: int, spec: NeuronCoreSpec) -> float:
     return n_bytes / spec.sbuf_bytes
 
 
+# ---------------------------------------------------------------- per-variant model
+
+# Tokens that share one load of each W block. naive, fused and deferred sweep W
+# once per 128-token tile. optimized groups 8 tiles into a 1,024-token super-block,
+# the largest that fits next to a double-buffered W block in 192 KiB per partition.
+VARIANT_TOKEN_BLOCK = {"naive": 128, "fused": 128, "optimized": 1024, "deferred": 128}
+
+
+@dataclass(frozen=True)
+class VariantPrediction:
+    """Predicted HBM traffic and time for one kernel variant at one shape.
+
+    floor_us assumes DMA and TensorE overlap perfectly, so the slower one sets
+    the time. serial_us assumes they never overlap (load, then compute). A real
+    kernel lands between the two, or above serial_us if DMA or TensorE run
+    below their spec peaks.
+    """
+
+    variant: str
+    T: int
+    w_reads: int
+    hbm_bytes: int
+    t_memory_us: float
+    t_compute_us: float
+    t_serial_pass_us: float  # naive's norm pass: runs before the matmul, overlaps nothing
+    useful_flops: int
+
+    @property
+    def floor_us(self) -> float:
+        return self.t_serial_pass_us + max(self.t_memory_us, self.t_compute_us)
+
+    @property
+    def serial_us(self) -> float:
+        return self.t_serial_pass_us + self.t_memory_us + self.t_compute_us
+
+    @property
+    def bound(self) -> str:
+        return "memory" if self.t_memory_us > self.t_compute_us else "compute"
+
+    def pct_of_peak(self, spec: NeuronCoreSpec, dtype: str, time_us: float) -> float:
+        """Useful matmul FLOPs over what TensorE could do at peak in that time."""
+        return self.useful_flops / (time_us * 1e-6 * spec.peak_tflops[dtype] * 1e12)
+
+
+def predict_variant(
+    spec: NeuronCoreSpec, variant: str, T: int, D: int, N: int, dtype: str, hbm_gbps: float
+) -> VariantPrediction:
+    """Bytes and time for naive / fused / optimized / deferred, from the loop structure alone.
+
+    TensorE streams one moving column per cycle through its 128 x 128 array, so
+    the matmul takes 2*T*D*N / peak. Each 128 x 128 transpose is one more
+    128-column pass, which adds P / N of the matmul time (about 2% for N = 6144).
+    Every variant transposes its token tiles on TensorE: deferred flips raw x
+    instead of the normalized x, but still flips it. ScalarE / VectorE work (the
+    norm, PSUM eviction) is assumed hidden under the TensorE and DMA time.
+
+    deferred reads the gamma-folded W, which is prepared offline and has the same
+    size as W, so its traffic equals fused.
+    """
+    b = DTYPE_BYTES[dtype]
+    w_reads = math.ceil(T / VARIANT_TOKEN_BLOCK[variant])
+    traffic = tiled_bytes(T, D, N, w_reads=w_reads, in_dtype=dtype, out_dtype=dtype)
+
+    serial_pass_bytes = 0
+    if variant == "naive":
+        # Pass 1 writes xn to HBM; pass 2 reads xn instead of x, so x is still read once.
+        serial_pass_bytes = b * (T * D + D) + b * T * D  # read x and gamma, write xn
+        # Pass 2 reads xn (same size as x) in place of x, and gamma belongs to pass 1.
+        traffic -= b * D
+
+    matmul_flops = 2 * T * D * N
+    t_matmul = matmul_flops / (spec.peak_tflops[dtype] * 1e12)
+    t_compute = t_matmul * (1 + spec.partitions / N)  # + transposes on TensorE
+    t_memory = traffic / (hbm_gbps * 1e9)
+    t_serial = serial_pass_bytes / (hbm_gbps * 1e9)
+
+    return VariantPrediction(
+        variant=variant,
+        T=T,
+        w_reads=w_reads,
+        hbm_bytes=traffic + serial_pass_bytes,
+        t_memory_us=t_memory * 1e6,
+        t_compute_us=t_compute * 1e6,
+        t_serial_pass_us=t_serial * 1e6,
+        useful_flops=matmul_flops,
+    )
+
+
 # ---------------------------------------------------------------- CLI
 
 
@@ -169,7 +257,15 @@ def _main() -> None:
         default="core-share",
         help="HBM ceiling: whole-device bandwidth, or the device split evenly across cores",
     )
+    p.add_argument(
+        "--variants",
+        action="store_true",
+        help="print predicted time per kernel variant (naive / fused / optimized / deferred) instead",
+    )
     args = p.parse_args()
+    if args.variants:
+        _print_variants(args)
+        return
 
     spec, model = SPECS[args.target], MODELS[args.model]
     bw = spec.hbm_gbps_device if args.bandwidth == "device" else spec.hbm_gbps_core_share
@@ -199,6 +295,31 @@ def _main() -> None:
         )
     print("\nunfused +%: extra HBM bytes if normalized x round-trips through HBM")
     print("W re-read +%: extra HBM bytes if W is re-read for every 128-token block")
+
+
+def _print_variants(args: argparse.Namespace) -> None:
+    from rmsnorm_matmul.shapes import MODELS
+
+    spec, model = SPECS[args.target], MODELS[args.model]
+    bw = spec.hbm_gbps_device if args.bandwidth == "device" else spec.hbm_gbps_core_share
+    D, N = model.hidden, model.qkv_out
+    tokens = (128, 512, 2048)
+    variants = ("naive", "fused", "optimized", "deferred")
+    preds = {(v, T): predict_variant(spec, v, T, D, N, args.dtype, bw) for v in variants for T in tokens}
+
+    print(f"{spec.name}, {args.dtype}, HBM {bw:.0f} GB/s ({args.bandwidth}), {model.name} QKV")
+    print("time in us: floor (DMA and TensorE overlap) - serial (no overlap)\n")
+    print("| Variant | " + " | ".join(f"T={T}" for T in tokens)
+          + f" | W reads (T={tokens[-1]}) | HBM MiB (T={tokens[-1]}) | bound | % of peak | vs naive |")
+    print("|---|" + "---:|" * (len(tokens) + 5))
+    naive_floor = preds[("naive", tokens[-1])].floor_us
+    for v in variants:
+        last = preds[(v, tokens[-1])]
+        cells = [f"{preds[(v, T)].floor_us:,.0f}-{preds[(v, T)].serial_us:,.0f}" for T in tokens]
+        pct = f"{last.pct_of_peak(spec, args.dtype, last.serial_us):.0%}-{last.pct_of_peak(spec, args.dtype, last.floor_us):.0%}"
+        print(f"| {v} | " + " | ".join(cells)
+              + f" | {last.w_reads} | {last.hbm_bytes / MiB:,.0f} | {last.bound} | {pct}"
+              + f" | {naive_floor / last.floor_us:.2f}x |")
 
 
 if __name__ == "__main__":
